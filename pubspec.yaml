@@ -1,0 +1,5 @@
+name: thoon
+description: Minimal zero-dependency Thoon update, appcast, and Crash Guard SDK for Dart and Flutter.
+version: 0.1.0
+environment:
+  sdk: '>=3.0.0 <4.0.0'
