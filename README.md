@@ -1,6 +1,6 @@
 # Thoon SDK for Dart and Flutter
 
-Update checks, verified downloads, changelogs, appcast URLs, and Crash Guard reports for Dart and Flutter apps published with [Thoon](https://docs.thoon.dev). Zero external runtime dependencies (`dart:io` only; not for web).
+Update checks, verified downloads, changelogs, appcast URLs, and Crash Guard reports for Dart and Flutter desktop, mobile, and CLI apps distributed with [Thoon](https://thoon.dev). Zero external runtime dependencies (`dart:io` only; not for web).
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. There is no tagged version yet.
@@ -57,7 +57,7 @@ dart test
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Java and Kotlin](https://github.com/thoon-dev/thoon-java) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Thoon](https://thoon.dev) · [Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 

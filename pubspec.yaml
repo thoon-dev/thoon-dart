@@ -1,7 +1,7 @@
 name: thoon
 description: Minimal zero-dependency Thoon update, verified download, changelog, appcast, and Crash Guard SDK for Dart and Flutter.
 version: 0.1.0
-homepage: https://thoon.dev
+homepage: https://docs.thoon.dev
 repository: https://github.com/thoon-dev/thoon-dart
 issue_tracker: https://github.com/thoon-dev/thoon-dart/issues
 
