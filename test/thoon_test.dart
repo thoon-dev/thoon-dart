@@ -23,9 +23,19 @@ void main() {
       sink.add(longInput.sublist(133));
       expect(
         sink.digestHex(),
-        'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0',
+        '41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3',
       );
       expect(sha256Hex(longInput), sink.digestHex());
+
+      final millionA = Sha256Digest();
+      final chunk = utf8.encode('a' * 1000);
+      for (var i = 0; i < 1000; i++) {
+        millionA.add(chunk);
+      }
+      expect(
+        millionA.digestHex(),
+        'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0',
+      );
     });
   });
 

@@ -660,10 +660,17 @@ class ThoonClient {
     return values.first;
   }
 
+  static String? _firstTokenHeader(HttpHeaders headers, String name) {
+    final raw = _firstHeader(headers, name);
+    if (raw == null) return null;
+    final token = raw.split(',').first.trim();
+    return token.isEmpty ? null : token;
+  }
+
   static ThoonSkew? _readSkew(HttpHeaders headers) {
-    final min = _firstHeader(headers, 'x-thoon-min-version');
-    final status = _firstHeader(headers, 'x-thoon-skew-status');
-    final offeredRaw = _firstHeader(headers, 'x-thoon-offered');
+    final min = _firstTokenHeader(headers, 'x-thoon-min-version');
+    final status = _firstTokenHeader(headers, 'x-thoon-skew-status');
+    final offeredRaw = _firstTokenHeader(headers, 'x-thoon-offered');
     final offered = offeredRaw == '1'
         ? true
         : (offeredRaw == '0' ? false : null);
