@@ -1,9 +1,6 @@
 # Thoon SDK for Dart and Flutter
 
-Update checks and Crash Guard reports for Dart and Flutter apps that are published with [Thoon](https://thoon-docs.thoon.workers.dev). It uses `dart:io` and no packages, so it does not run on the web.
-
-> [!WARNING]
-> Experimental, before v1. The API can still change. The package is not on pub.dev yet.
+Update checks, verified downloads, changelogs, appcast URLs, and Crash Guard reports for Dart and Flutter apps published with [Thoon](https://thoon-docs.thoon.workers.dev). Zero external runtime dependencies (`dart:io` only; not for web).
 
 ```yaml
 dependencies:
@@ -12,6 +9,7 @@ dependencies:
 ```
 
 ```dart
+import 'dart:io';
 import 'package:thoon/thoon.dart';
 
 final client = ThoonClient(const ThoonOptions(
@@ -20,32 +18,36 @@ final client = ThoonClient(const ThoonOptions(
   channel: 'stable',
   currentVersion: '1.2.0',
   deviceId: 'install-uuid',
-  baseUrl: 'https://thoon-api.thoon.workers.dev',
 ));
 
-// For the auto_updater and upgrader packages
+// For auto_updater / upgrader
 final feedUrl = client.appcastUrl();
 
 final result = await client.checkUpdate();
-if (result.status == 'available') {
-  print('Update available: ${result.release?.version}');
+switch (result) {
+  case ThoonUpdateAvailable(:final release, :final asset):
+    if (asset != null) {
+      await client.downloadVerifiedToFile(asset, File('update.zip'));
+    }
+    stdout.writeln('Update available: ${release.version}');
+  case ThoonManualUpdateRequired(:final minimumVersion, :final notes):
+    stdout.writeln('Manual update required ($minimumVersion): $notes');
+  case ThoonUpdateCurrent():
+  case ThoonUpdateNotModified():
+    break;
 }
 
-await client.reportBootOk();
-await client.reportCrash(const ThoonCrashReport(
-  errorType: 'FlutterError',
-  message: 'boom',
-  signature: 'flutter:main.dart:42',
-));
+final changelog = await client.getChangelog(limit: 10);
+await client.reportStart();
+client.close();
 ```
 
-`baseUrl` defaults to `https://api.thoon.dev`, which is not live yet. Until it is, set it to `https://thoon-api.thoon.workers.dev`.
-
-## Check
+## Test
 
 ```bash
 dart pub get
-dart analyze
+dart analyze --fatal-infos
+dart test
 ```
 
 ## Other languages
