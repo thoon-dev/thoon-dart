@@ -32,9 +32,8 @@ class _FakeHttpResponse extends Stream<List<int>>
   final int statusCode;
   @override
   final HttpHeaders headers;
-  final List<int> _bytes;
 
-  _FakeHttpResponse(this.statusCode, this.headers, [this._bytes = const []]);
+  _FakeHttpResponse(this.statusCode, this.headers);
 
   @override
   StreamSubscription<List<int>> listen(
@@ -43,9 +42,7 @@ class _FakeHttpResponse extends Stream<List<int>>
     void Function()? onDone,
     bool? cancelOnError,
   }) =>
-      Stream<List<int>>.fromIterable(
-        _bytes.isEmpty ? const <List<int>>[] : <List<int>>[_bytes],
-      ).listen(
+      const Stream<List<int>>.empty().listen(
         onData,
         onError: onError,
         onDone: onDone,
