@@ -11,8 +11,17 @@ const String defaultBaseUrl = 'https://api.thoon.dev';
 
 const int _maxRedirects = 5;
 const int _maxJsonBytes = 1024 * 1024;
+const int _maxErrorBodyBytes = 4096;
+const int _maxCacheEntries = 64;
 const Duration _metadataTimeout = Duration(seconds: 10);
 const Duration _telemetryTimeout = Duration(seconds: 5);
+const Duration _defaultDownloadTimeout = Duration(minutes: 5);
+
+final RegExp _piiBearer = RegExp(r'Bearer\s+[A-Za-z0-9._~+/=-]+', caseSensitive: false);
+final RegExp _piiMacHome = RegExp(r'/Users/[^/\s:]+/');
+final RegExp _piiLinuxHome = RegExp(r'/home/[^/\s:]+/');
+final RegExp _piiWinHome = RegExp(r'[A-Za-z]:\\Users\\[^\\\s:]+\\');
+final RegExp _piiEmail = RegExp(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}');
 
 class _CachedRelease {
   final String etag;
@@ -26,6 +35,7 @@ class ThoonClient {
   final HttpClient _http;
   final bool _ownsHttp;
   final Duration _timeout;
+  final Duration _downloadTimeout;
   final String _org;
   final String _project;
   final String _currentVersion;
@@ -42,9 +52,15 @@ class ThoonClient {
     this.options, {
     HttpClient? httpClient,
     Duration timeout = _metadataTimeout,
+    Duration? downloadTimeout,
   })  : _http = httpClient ?? HttpClient(),
         _ownsHttp = httpClient == null,
         _timeout = timeout,
+        _downloadTimeout = (downloadTimeout != null && downloadTimeout > Duration.zero)
+            ? downloadTimeout
+            : (options.downloadTimeout > Duration.zero
+                ? options.downloadTimeout
+                : _defaultDownloadTimeout),
         _org = options.org.trim(),
         _project = options.project.trim(),
         _currentVersion = options.currentVersion.trim(),
@@ -122,7 +138,9 @@ class ThoonClient {
   }) async {
     final url = genericManifestUrl(channel: channel, includeQuery: true);
     final cached = _updateCache[url];
-    final etagToSend = ifNoneMatch ?? cached?.etag;
+    final explicitEtag =
+        (ifNoneMatch != null && ifNoneMatch.trim().isNotEmpty) ? ifNoneMatch.trim() : null;
+    final etagToSend = explicitEtag ?? cached?.etag;
 
     final res = await _sendFollowingRedirects(
       Uri.parse(url),
@@ -134,7 +152,8 @@ class ThoonClient {
     );
 
     final skew = _readSkew(res.headers);
-    final responseEtag = _firstHeader(res.headers, 'etag');
+    final rawEtag = _firstHeader(res.headers, 'etag')?.trim();
+    final responseEtag = (rawEtag != null && rawEtag.isNotEmpty) ? rawEtag : null;
 
     if (res.statusCode == HttpStatus.noContent) {
       await _drainBounded(res, 1024);
@@ -142,7 +161,11 @@ class ThoonClient {
     }
     if (res.statusCode == HttpStatus.notModified) {
       await _drainBounded(res, 1024);
-      final cachedRelease = cached?.release;
+      final matchesCache = cached != null &&
+          etagToSend != null &&
+          etagToSend == cached.etag &&
+          (responseEtag == null || responseEtag == etagToSend);
+      final cachedRelease = matchesCache ? cached.release : null;
       final cachedAsset = cachedRelease == null
           ? null
           : selectAsset(cachedRelease.assets, _platform, _arch);
@@ -154,22 +177,21 @@ class ThoonClient {
       );
     }
 
-    final body = await _readBoundedUtf8(res, _maxJsonBytes, _timeout);
     if (res.statusCode == HttpStatus.upgradeRequired) {
+      final body = await _readBoundedUtf8(res, _maxJsonBytes, _timeout);
       return _parseManualUpdate(body, skew: skew, etag: responseEtag);
     }
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw ThoonException(
-        'Update check failed: $body',
-        statusCode: res.statusCode,
-      );
+      final snippet = await _readErrorSnippet(res, _maxErrorBodyBytes, _timeout);
+      throw _httpError('Update check failed', res.statusCode, snippet, res.headers);
     }
 
+    final body = await _readBoundedUtf8(res, _maxJsonBytes, _timeout);
     final decoded = _decodeJsonObject(body, 'release');
     final release = ThoonRelease.fromJson(decoded);
     final asset = selectAsset(release.assets, _platform, _arch);
-    if (responseEtag != null && responseEtag.isNotEmpty) {
-      _updateCache[url] = _CachedRelease(responseEtag, release);
+    if (responseEtag != null) {
+      _putBounded(_updateCache, url, _CachedRelease(responseEtag, release));
     }
     return ThoonUpdateAvailable(
       release,
@@ -187,18 +209,16 @@ class ThoonClient {
       method: 'GET',
       includeLicense: false,
       includeDeviceId: false,
+      timeout: _downloadTimeout,
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      await _drainBounded(res, 4096);
-      throw ThoonException(
-        'Download failed with status ${res.statusCode}',
-        statusCode: res.statusCode,
-      );
+      final snippet = await _readErrorSnippet(res, _maxErrorBodyBytes, _timeout);
+      throw _httpError('Download failed', res.statusCode, snippet, res.headers);
     }
 
     final hasher = Sha256Digest();
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in res) {
+    await for (final chunk in res.timeout(_downloadTimeout)) {
       hasher.add(chunk);
       builder.add(chunk);
     }
@@ -225,18 +245,16 @@ class ThoonClient {
         method: 'GET',
         includeLicense: false,
         includeDeviceId: false,
+        timeout: _downloadTimeout,
       );
       if (res.statusCode < 200 || res.statusCode >= 300) {
-        await _drainBounded(res, 4096);
-        throw ThoonException(
-          'Download failed with status ${res.statusCode}',
-          statusCode: res.statusCode,
-        );
+        final snippet = await _readErrorSnippet(res, _maxErrorBodyBytes, _timeout);
+        throw _httpError('Download failed', res.statusCode, snippet, res.headers);
       }
 
       sink = tmpFile.openWrite();
       final hasher = Sha256Digest();
-      await for (final chunk in res) {
+      await for (final chunk in res.timeout(_downloadTimeout)) {
         hasher.add(chunk);
         sink.add(chunk);
       }
@@ -280,7 +298,9 @@ class ThoonClient {
     final query = params.isEmpty ? '' : '?${_encodeQueryMap(params)}';
     final url = '${_feedBase(channel)}/changelog.json$query';
 
-    final etagToSend = ifNoneMatch ?? _changelogEtags[url];
+    final explicitEtag =
+        (ifNoneMatch != null && ifNoneMatch.trim().isNotEmpty) ? ifNoneMatch.trim() : null;
+    final etagToSend = explicitEtag ?? _changelogEtags[url];
     final res = await _sendFollowingRedirects(
       Uri.parse(url),
       method: 'GET',
@@ -290,7 +310,8 @@ class ThoonClient {
       timeout: _timeout,
     );
 
-    final responseEtag = _firstHeader(res.headers, 'etag');
+    final rawEtag = _firstHeader(res.headers, 'etag')?.trim();
+    final responseEtag = (rawEtag != null && rawEtag.isNotEmpty) ? rawEtag : null;
     if (res.statusCode == HttpStatus.notModified) {
       await _drainBounded(res, 1024);
       return ThoonChangelogPage(
@@ -303,14 +324,12 @@ class ThoonClient {
       );
     }
 
-    final body = await _readBoundedUtf8(res, _maxJsonBytes, _timeout);
     if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw ThoonException(
-        'Changelog request failed: $body',
-        statusCode: res.statusCode,
-      );
+      final snippet = await _readErrorSnippet(res, _maxErrorBodyBytes, _timeout);
+      throw _httpError('Changelog request failed', res.statusCode, snippet, res.headers);
     }
 
+    final body = await _readBoundedUtf8(res, _maxJsonBytes, _timeout);
     final decoded = _decodeJsonObject(body, 'changelog');
     final rawReleases = (decoded['releases'] as List<dynamic>?) ?? const [];
     final entries = rawReleases
@@ -318,8 +337,8 @@ class ThoonClient {
         .map(ThoonChangelogEntry.fromJson)
         .toList(growable: false);
 
-    if (responseEtag != null && responseEtag.isNotEmpty) {
-      _changelogEtags[url] = responseEtag;
+    if (responseEtag != null) {
+      _putBounded(_changelogEtags, url, responseEtag);
     }
 
     return ThoonChangelogPage(
@@ -353,23 +372,7 @@ class ThoonClient {
       payload['rebootReason'] = rebootReason;
     }
 
-    final res = await _postReport('boot-ok', payload);
-    final body = await _readBoundedUtf8(res, 16 * 1024, _telemetryTimeout);
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw ThoonException('Report failed: $body', statusCode: res.statusCode);
-    }
-    if (res.statusCode == HttpStatus.accepted && body.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(body);
-        if (decoded is Map<String, dynamic> &&
-            decoded['accepted'] == false &&
-            decoded['reason'] == 'zero_telemetry') {
-          _telemetryDisabled = true;
-        }
-      } catch (_) {
-        // Ignore malformed telemetry response bodies.
-      }
-    }
+    await _postReportAndHandle('boot-ok', payload);
   }
 
   /// Reports a crash event to Crash Guard.
@@ -380,23 +383,17 @@ class ThoonClient {
       'channel': _channel,
       'platform': _platform,
       'arch': _arch,
-      'errorType': report.errorType,
-      'message': report.message,
+      'errorType': _scrubPii(report.errorType, 256),
+      'message': _scrubPii(report.message, 2048),
     };
     if (report.signature != null && report.signature!.isNotEmpty) {
-      payload['signature'] = report.signature;
+      payload['signature'] = _scrubPii(report.signature!, 256);
+    }
+    if (report.stack != null && report.stack!.isNotEmpty) {
+      payload['stack'] = _scrubPii(report.stack!, 16384);
     }
 
-    final res = await _postReport(null, payload);
-    if (res.statusCode == HttpStatus.noContent) {
-      await _drainBounded(res, 1024);
-      _telemetryDisabled = true;
-      return;
-    }
-    final body = await _readBoundedUtf8(res, 16 * 1024, _telemetryTimeout);
-    if (res.statusCode < 200 || res.statusCode >= 300) {
-      throw ThoonException('Report failed: $body', statusCode: res.statusCode);
-    }
+    await _postReportAndHandle(null, payload);
   }
 
   /// Closes the underlying `HttpClient` if created by this instance.
@@ -404,6 +401,42 @@ class ThoonClient {
     if (_ownsHttp) {
       _http.close(force: force);
     }
+  }
+
+  static void _putBounded<V>(Map<String, V> map, String key, V value) {
+    map.remove(key);
+    map[key] = value;
+    while (map.length > _maxCacheEntries) {
+      map.remove(map.keys.first);
+    }
+  }
+
+  static String _scrubPii(String text, int maxBytes) {
+    if (text.isEmpty) return '';
+    var cleaned = text.replaceAll(_piiBearer, 'Bearer [REDACTED]');
+    cleaned = cleaned.replaceAll(_piiMacHome, '/Users/[REDACTED]/');
+    cleaned = cleaned.replaceAll(_piiLinuxHome, '/home/[REDACTED]/');
+    cleaned = cleaned.replaceAll(_piiWinHome, r'C:\Users\[REDACTED]\');
+    cleaned = cleaned.replaceAll(_piiEmail, '[REDACTED_EMAIL]');
+
+    final bytes = utf8.encode(cleaned);
+    if (bytes.length <= maxBytes) return cleaned;
+    var len = maxBytes;
+    while (len > 0 && (bytes[len - 1] & 0xC0) == 0x80) {
+      len--;
+    }
+    if (len > 0 && (bytes[len - 1] & 0x80) != 0) {
+      final lead = bytes[len - 1];
+      final seqLen = (lead & 0xE0) == 0xC0
+          ? 2
+          : (lead & 0xF0) == 0xE0
+              ? 3
+              : 4;
+      if (len - 1 + seqLen > maxBytes) {
+        len--;
+      }
+    }
+    return utf8.decode(bytes.sublist(0, len), allowMalformed: true);
   }
 
   String _feedBase(String? channel) {
@@ -416,16 +449,16 @@ class ThoonClient {
     return '$_baseUrl/u/${Uri.encodeComponent(_org)}/${Uri.encodeComponent(_project)}/ch/$ch';
   }
 
-  Future<HttpClientResponse> _postReport(
+  Future<void> _postReportAndHandle(
     String? suffix,
     Map<String, dynamic> payload,
-  ) {
+  ) async {
     final project = Uri.encodeComponent(_project);
     final org = Uri.encodeComponent(_org);
     final path = suffix == null
         ? '/c/$project?org=$org'
         : '/c/$project/$suffix?org=$org';
-    return _sendFollowingRedirects(
+    final res = await _sendFollowingRedirects(
       Uri.parse('$_baseUrl$path'),
       method: 'POST',
       bodyBytes: utf8.encode(jsonEncode(payload)),
@@ -433,6 +466,29 @@ class ThoonClient {
       includeDeviceId: true,
       timeout: _telemetryTimeout,
     );
+
+    if (res.statusCode == HttpStatus.noContent) {
+      await _drainBounded(res, 1024);
+      _telemetryDisabled = true;
+      return;
+    }
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      final snippet = await _readErrorSnippet(res, _maxErrorBodyBytes, _telemetryTimeout);
+      throw _httpError('Report failed', res.statusCode, snippet, res.headers);
+    }
+    final body = await _readBoundedUtf8(res, 16 * 1024, _telemetryTimeout);
+    if (res.statusCode == HttpStatus.accepted && body.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(body);
+        if (decoded is Map<String, dynamic> &&
+            decoded['accepted'] == false &&
+            decoded['reason'] == 'zero_telemetry') {
+          _telemetryDisabled = true;
+        }
+      } catch (_) {
+        // Ignore malformed telemetry response bodies.
+      }
+    }
   }
 
   Future<HttpClientResponse> _sendFollowingRedirects(
@@ -507,7 +563,12 @@ class ThoonClient {
         );
       }
 
-      final nextUri = currentUri.resolve(location);
+      final Uri nextUri;
+      try {
+        nextUri = currentUri.resolve(location.trim());
+      } on FormatException catch (e) {
+        throw ThoonException('Malformed redirect Location: ${e.message}');
+      }
       final nextScheme = nextUri.scheme.toLowerCase();
       if (nextScheme != 'http' && nextScheme != 'https') {
         throw ThoonException('Refused redirect to unsupported scheme: $nextScheme');
@@ -515,10 +576,13 @@ class ThoonClient {
       if (scheme == 'https' && nextScheme != 'https') {
         throw const ThoonException('Refused insecure HTTPS to HTTP redirect');
       }
-      if (!_isSameOrigin(currentUri, nextUri)) {
+      if (!isTrustedUrl(nextUri.toString())) {
+        throw ThoonException('Refused untrusted redirect URL: $nextUri');
+      }
+      if (!_isSameOrigin(initialUri, nextUri)) {
         sameOrigin = false;
       }
-      if (status == 303 ||
+      if ((status == 303 && currentMethod != 'GET' && currentMethod != 'HEAD') ||
           ((status == 301 || status == 302) && currentMethod == 'POST')) {
         currentMethod = 'GET';
         currentBody = null;
@@ -527,6 +591,43 @@ class ThoonClient {
     }
 
     throw const ThoonException('Exceeded maximum redirect limit ($_maxRedirects)');
+  }
+
+  static ThoonHttpException _httpError(
+    String op,
+    int statusCode,
+    String snippet,
+    HttpHeaders headers,
+  ) {
+    final retryAfter = (statusCode == 429 || statusCode == 503)
+        ? _parseRetryAfter(headers)
+        : null;
+    final msg = snippet.isEmpty ? '$op ($statusCode)' : '$op: $snippet';
+    return ThoonHttpException(
+      msg,
+      statusCode: statusCode,
+      retryAfter: retryAfter,
+      body: snippet,
+    );
+  }
+
+  static Duration? _parseRetryAfter(HttpHeaders headers) {
+    final raw = _firstHeader(headers, 'retry-after')?.trim();
+    if (raw == null || raw.isEmpty) return null;
+    final first = raw.split(',').first.trim();
+    final secs = double.tryParse(first);
+    if (secs != null && secs.isFinite) {
+      return secs <= 0 ? Duration.zero : Duration(milliseconds: (secs * 1000).round());
+    }
+    try {
+      final dt = HttpDate.parse(raw);
+      final diff = dt.difference(DateTime.now().toUtc());
+      return diff.isNegative ? Duration.zero : diff;
+    } on HttpException {
+      return null;
+    } on FormatException {
+      return null;
+    }
   }
 
   static bool _isSameOrigin(Uri a, Uri b) =>
@@ -638,6 +739,29 @@ class ThoonClient {
         throw ThoonException('Response body exceeds $maxBytes bytes');
       }
       builder.add(chunk);
+    }
+    return utf8.decode(builder.takeBytes(), allowMalformed: true);
+  }
+
+  static Future<String> _readErrorSnippet(
+    HttpClientResponse res,
+    int maxBytes,
+    Duration timeout,
+  ) async {
+    final builder = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in res.timeout(timeout)) {
+        final remaining = maxBytes - builder.length;
+        if (remaining <= 0) break;
+        if (chunk.length <= remaining) {
+          builder.add(chunk);
+        } else {
+          builder.add(chunk.sublist(0, remaining));
+          break;
+        }
+      }
+    } catch (_) {
+      // Best-effort snippet read; never mask the HTTP status code.
     }
     return utf8.decode(builder.takeBytes(), allowMalformed: true);
   }

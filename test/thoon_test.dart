@@ -1,8 +1,92 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
 import 'package:thoon/thoon.dart';
+
+class _FakeHttpHeaders implements HttpHeaders {
+  final Map<String, List<String>> _map;
+
+  _FakeHttpHeaders([Map<String, List<String>>? initial])
+      : _map = {
+          if (initial != null)
+            for (final e in initial.entries) e.key.toLowerCase(): e.value,
+        };
+
+  @override
+  List<String>? operator [](String name) => _map[name.toLowerCase()];
+
+  @override
+  void set(String name, Object value, {bool preserveHeaderCase = false}) {
+    _map[name.toLowerCase()] = <String>[value.toString()];
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpResponse extends Stream<List<int>>
+    implements HttpClientResponse {
+  @override
+  final int statusCode;
+  @override
+  final HttpHeaders headers;
+  final List<int> _bytes;
+
+  _FakeHttpResponse(this.statusCode, this.headers, [this._bytes = const []]);
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int> event)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) =>
+      Stream<List<int>>.fromIterable(
+        _bytes.isEmpty ? const <List<int>>[] : <List<int>>[_bytes],
+      ).listen(
+        onData,
+        onError: onError,
+        onDone: onDone,
+        cancelOnError: cancelOnError,
+      );
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpRequest implements HttpClientRequest {
+  final HttpClientResponse _response;
+  @override
+  bool followRedirects = true;
+  @override
+  final HttpHeaders headers = _FakeHttpHeaders();
+
+  _FakeHttpRequest(this._response);
+
+  @override
+  Future<HttpClientResponse> close() async => _response;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeHttpClient implements HttpClient {
+  final HttpClientResponse Function(String method, Uri url) _responder;
+
+  _FakeHttpClient(this._responder);
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) async =>
+      _FakeHttpRequest(_responder(method, url));
+
+  @override
+  void close({bool force = false}) {}
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   group('sha256', () {
@@ -373,6 +457,326 @@ void main() {
         message: 'ignored after 204',
       ));
       expect(crashCalls, 1);
+    });
+
+    test('enforces redirect hop limit, HTTPS->HTTP downgrade, edge locations, and POST semantics', () async {
+      // HTTPS -> HTTP downgrade refused via fake client
+      final fakeClient = ThoonClient(
+        const ThoonOptions(
+          org: 'acme',
+          project: 'desktop',
+          currentVersion: '1.0.0',
+        ),
+        httpClient: _FakeHttpClient(
+          (method, uri) => _FakeHttpResponse(
+            HttpStatus.found,
+            _FakeHttpHeaders(<String, List<String>>{
+              'location': <String>['http://127.0.0.1/downgrade'],
+            }),
+          ),
+        ),
+      );
+      await expectLater(
+        fakeClient.checkUpdate,
+        throwsA(isA<ThoonException>()),
+      );
+
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      addTearDown(() => server.close(force: true));
+      final base = 'http://127.0.0.1:${server.port}';
+      final methods302 = <String>[];
+      final bodies302 = <String>[];
+      final methods307 = <String>[];
+      final bodies307 = <String>[];
+
+      server.listen((req) async {
+        final path = req.uri.path;
+        if (path.contains('/five/')) {
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.set('location', '/hop5/1');
+        } else if (path.startsWith('/hop5/')) {
+          final n = int.parse(path.substring('/hop5/'.length));
+          if (n < 5) {
+            req.response.statusCode = HttpStatus.found;
+            req.response.headers.set('location', '/hop5/${n + 1}');
+          } else {
+            req.response.statusCode = HttpStatus.noContent;
+          }
+        } else if (path.contains('/six/')) {
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.set('location', '/hop6/1');
+        } else if (path.startsWith('/hop6/')) {
+          final n = int.parse(path.substring('/hop6/'.length));
+          if (n < 6) {
+            req.response.statusCode = HttpStatus.found;
+            req.response.headers.set('location', '/hop6/${n + 1}');
+          } else {
+            req.response.statusCode = HttpStatus.noContent;
+          }
+        } else if (path.contains('/userinfo/')) {
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.set('location', 'https://u:p@cdn.example.com/a');
+        } else if (path.contains('/remotehttp/')) {
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.set('location', 'http://evil.example/a');
+        } else if (path == '/c/p302/boot-ok') {
+          methods302.add(req.method);
+          bodies302.add(await utf8.decoder.bind(req).join());
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.set('location', '/final302');
+        } else if (path == '/final302') {
+          methods302.add(req.method);
+          bodies302.add(await utf8.decoder.bind(req).join());
+          req.response.statusCode = HttpStatus.accepted;
+          req.response.write('{"accepted":true}');
+        } else if (path == '/c/p307/boot-ok') {
+          methods307.add(req.method);
+          bodies307.add(await utf8.decoder.bind(req).join());
+          req.response.statusCode = HttpStatus.temporaryRedirect;
+          req.response.headers.set('location', '/final307');
+        } else if (path == '/final307') {
+          methods307.add(req.method);
+          bodies307.add(await utf8.decoder.bind(req).join());
+          req.response.statusCode = HttpStatus.accepted;
+          req.response.write('{"accepted":true}');
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+
+      final client = ThoonClient(ThoonOptions(
+        org: 'acme',
+        project: 'desktop',
+        currentVersion: '1.0.0',
+        baseUrl: base,
+      ));
+      addTearDown(client.close);
+
+      expect(await client.checkUpdate(channel: 'five'), isA<ThoonUpdateCurrent>());
+      await expectLater(() => client.checkUpdate(channel: 'six'), throwsA(isA<ThoonException>()));
+      await expectLater(() => client.checkUpdate(channel: 'userinfo'), throwsA(isA<ThoonException>()));
+      await expectLater(() => client.checkUpdate(channel: 'remotehttp'), throwsA(isA<ThoonException>()));
+
+      final c302 = ThoonClient(ThoonOptions(
+        org: 'acme',
+        project: 'p302',
+        currentVersion: '1.0.0',
+        baseUrl: base,
+      ));
+      addTearDown(c302.close);
+      await c302.reportStart();
+      expect(methods302, <String>['POST', 'GET']);
+      expect(bodies302[1], isEmpty);
+
+      final c307 = ThoonClient(ThoonOptions(
+        org: 'acme',
+        project: 'p307',
+        currentVersion: '1.0.0',
+        baseUrl: base,
+      ));
+      addTearDown(c307.close);
+      await c307.reportStart();
+      expect(methods307, <String>['POST', 'POST']);
+      expect(bodies307[1], bodies307[0]);
+    });
+
+    test('handles 429 Retry-After, 5xx oversized, malformed JSON, 304 mismatch, changelog 304, zero-telemetry symmetry, and PII scrubbing', () async {
+      expect(normalizePlatform('win64'), 'windows');
+      expect(isTrustedUrl('  https://api.thoon.dev/x  '), isTrue);
+
+      final server = await HttpServer.bind('127.0.0.1', 0);
+      final tmpDir = await Directory.systemTemp.createTemp('thoon-dart-5xx-');
+      addTearDown(() => server.close(force: true));
+      addTearDown(() => tmpDir.delete(recursive: true));
+      final base = 'http://127.0.0.1:${server.port}';
+      final futureDate = HttpDate.format(
+        DateTime.now().toUtc().add(const Duration(seconds: 120)),
+      );
+      var clStep = 0;
+      var mismatchStep = 0;
+      var ztStartCalls = 0;
+      var ztCrashCalls = 0;
+      String? crashBody;
+
+      server.listen((req) async {
+        final path = req.uri.path;
+        if (path.contains('/r429sec/')) {
+          req.response.statusCode = HttpStatus.tooManyRequests;
+          req.response.headers.set('retry-after', '30');
+          req.response.write('slow down');
+        } else if (path.contains('/r429date/')) {
+          req.response.statusCode = HttpStatus.tooManyRequests;
+          req.response.headers.set('retry-after', futureDate);
+          req.response.write('wait');
+        } else if (path.contains('/r500big/')) {
+          req.response.statusCode = HttpStatus.internalServerError;
+          req.response.add(List<int>.filled((1024 * 1024) + 64, 65));
+        } else if (path.contains('/r200big/')) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.add(List<int>.filled((1024 * 1024) + 64, 65));
+        } else if (path.contains('/badjson/')) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write('{not-json');
+        } else if (path.contains('/etagmismatch/')) {
+          mismatchStep++;
+          if (mismatchStep == 1) {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.set('etag', '"v1"');
+            req.response.write('{"version":"1.1.0","notes":"","assets":[]}');
+          } else {
+            req.response.statusCode = HttpStatus.notModified;
+            req.response.headers.set('etag', '"v2"');
+          }
+        } else if (path.endsWith('/changelog.json')) {
+          clStep++;
+          if (clStep == 2) {
+            req.response.statusCode = HttpStatus.notModified;
+          } else {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.set('etag', '"cl-1"');
+            req.response.write('{"channel":"stable","releases":[],"nextCursor":null}');
+          }
+        } else if (path == '/r/fail502') {
+          req.response.statusCode = HttpStatus.badGateway;
+          req.response.write('bad gateway');
+        } else if (path == '/c/zt204/boot-ok') {
+          ztStartCalls++;
+          req.response.statusCode = HttpStatus.noContent;
+        } else if (path == '/c/zt202') {
+          ztCrashCalls++;
+          req.response.statusCode = HttpStatus.accepted;
+          req.response.write('{"accepted":false,"reason":"zero_telemetry"}');
+        } else if (path == '/c/pii') {
+          crashBody = await utf8.decoder.bind(req).join();
+          req.response.statusCode = HttpStatus.accepted;
+          req.response.write('{"accepted":true}');
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+
+      final client = ThoonClient(ThoonOptions(
+        org: 'acme',
+        project: 'pii',
+        currentVersion: '1.0.0',
+        baseUrl: base,
+      ));
+      addTearDown(client.close);
+
+      // 429 delta-seconds
+      await expectLater(
+        () => client.checkUpdate(channel: 'r429sec'),
+        throwsA(
+          isA<ThoonHttpException>()
+              .having((e) => e.statusCode, 'statusCode', 429)
+              .having((e) => e.retryAfter, 'retryAfter', const Duration(seconds: 30)),
+        ),
+      );
+
+      // 429 HTTP-date
+      await expectLater(
+        () => client.checkUpdate(channel: 'r429date'),
+        throwsA(
+          isA<ThoonHttpException>()
+              .having((e) => e.statusCode, 'statusCode', 429)
+              .having((e) => e.retryAfter?.inSeconds ?? 0, 'retryAfter > 100', greaterThan(100)),
+        ),
+      );
+
+      // Oversized 500 preserves statusCode 500
+      await expectLater(
+        () => client.checkUpdate(channel: 'r500big'),
+        throwsA(
+          isA<ThoonHttpException>().having((e) => e.statusCode, 'statusCode', 500),
+        ),
+      );
+
+      // Oversized 200 and malformed JSON throw ThoonException
+      await expectLater(() => client.checkUpdate(channel: 'r200big'), throwsA(isA<ThoonException>()));
+      await expectLater(() => client.checkUpdate(channel: 'badjson'), throwsA(isA<ThoonException>()));
+
+      // 304 with mismatched explicit ifNoneMatch does NOT return stale cached release
+      final first = await client.checkUpdate(channel: 'etagmismatch');
+      expect(first, isA<ThoonUpdateAvailable>());
+      final second = await client.checkUpdate(channel: 'etagmismatch', ifNoneMatch: '"v2"');
+      expect(second, isA<ThoonUpdateNotModified>());
+      expect((second as ThoonUpdateNotModified).release, isNull);
+
+      // Changelog 304
+      final cl1 = await client.getChangelog();
+      expect(cl1.notModified, isFalse);
+      final cl2 = await client.getChangelog();
+      expect(cl2.notModified, isTrue);
+      expect(cl2.etag, '"cl-1"');
+
+      // Download preflight and 5xx cleanup
+      const badUrlAsset = ThoonAsset(
+        platform: 'linux',
+        arch: 'x86_64',
+        kind: 'full',
+        component: 'main',
+        fileName: 'a.bin',
+        sha256: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        url: 'http://evil.example/a.bin',
+      );
+      await expectLater(() => client.downloadVerified(badUrlAsset), throwsA(isA<ThoonException>()));
+
+      final fail502Asset = ThoonAsset(
+        platform: 'linux',
+        arch: 'x86_64',
+        kind: 'full',
+        component: 'main',
+        fileName: 'a.bin',
+        sha256: 'a' * 64,
+        url: '$base/r/fail502',
+      );
+      final dest = File('${tmpDir.path}${Platform.pathSeparator}a.bin');
+      await expectLater(
+        () => client.downloadVerifiedToFile(fail502Asset, dest),
+        throwsA(isA<ThoonHttpException>().having((e) => e.statusCode, 'statusCode', 502)),
+      );
+      expect(tmpDir.listSync(), isEmpty);
+
+      // Symmetric zero-telemetry: 204 on reportStart disables reportCrash; 202 on reportCrash disables reportStart
+      final zt204 = ThoonClient(ThoonOptions(
+        org: 'acme',
+        project: 'zt204',
+        currentVersion: '1.0.0',
+        baseUrl: base,
+      ));
+      addTearDown(zt204.close);
+      await zt204.reportStart();
+      await zt204.reportCrash(const ThoonCrashReport(errorType: 'E', message: 'm'));
+      expect(ztStartCalls, 1);
+
+      final zt202 = ThoonClient(ThoonOptions(
+        org: 'acme',
+        project: 'zt202',
+        currentVersion: '1.0.0',
+        baseUrl: base,
+      ));
+      addTearDown(zt202.close);
+      await zt202.reportCrash(const ThoonCrashReport(errorType: 'E', message: 'm'));
+      await zt202.reportStart();
+      expect(ztCrashCalls, 1);
+
+      // Crash PII scrubbing
+      await client.reportCrash(const ThoonCrashReport(
+        errorType: 'RangeError',
+        message: 'User alice@example.com with Bearer tok_999 at /Users/alice/app.dart',
+        signature: 'sig:/home/bob/main.dart',
+        stack: r'at C:\Users\carol\app.dart:12',
+      ));
+      expect(crashBody, isNotNull);
+      expect(crashBody, isNot(contains('alice@example.com')));
+      expect(crashBody, isNot(contains('tok_999')));
+      expect(crashBody, isNot(contains('/Users/alice/')));
+      expect(crashBody, isNot(contains('/home/bob/')));
+      expect(crashBody, isNot(contains('carol')));
+      expect(crashBody, contains('[REDACTED_EMAIL]'));
+      expect(crashBody, contains('Bearer [REDACTED]'));
     });
   });
 }

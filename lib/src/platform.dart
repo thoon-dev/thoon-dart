@@ -11,6 +11,7 @@ String normalizePlatform(String value) {
     case 'darwin':
       return 'darwin';
     case 'win32':
+    case 'win64':
     case 'win':
     case 'windows':
       return 'windows';
@@ -56,8 +57,9 @@ String normalizeArch(String value) {
 
 /// Returns true for `https:` URLs without embedded credentials, or loopback `http:`.
 bool isTrustedUrl(String rawUrl) {
-  if (rawUrl.trim().isEmpty) return false;
-  final uri = Uri.tryParse(rawUrl);
+  final trimmed = rawUrl.trim();
+  if (trimmed.isEmpty) return false;
+  final uri = Uri.tryParse(trimmed);
   if (uri == null || !uri.hasScheme || uri.host.isEmpty) return false;
   if (uri.userInfo.isNotEmpty) return false;
   final scheme = uri.scheme.toLowerCase();

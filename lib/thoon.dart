@@ -13,6 +13,7 @@ export 'src/models.dart'
         ThoonCrashReport,
         ThoonException,
         ThoonFeedUrls,
+        ThoonHttpException,
         ThoonManualUpdateRequired,
         ThoonOptions,
         ThoonRelease,

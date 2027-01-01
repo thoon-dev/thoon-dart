@@ -12,6 +12,18 @@ class ThoonException implements Exception {
       : 'ThoonException($statusCode): $message';
 }
 
+class ThoonHttpException extends ThoonException {
+  final Duration? retryAfter;
+  final String? body;
+
+  const ThoonHttpException(
+    super.message, {
+    required int super.statusCode,
+    this.retryAfter,
+    this.body,
+  });
+}
+
 class ThoonOptions {
   final String org;
   final String project;
@@ -23,6 +35,7 @@ class ThoonOptions {
   final String? licenseKey;
   final String baseUrl;
   final String? feedBaseUrl;
+  final Duration downloadTimeout;
 
   const ThoonOptions({
     required this.org,
@@ -35,6 +48,7 @@ class ThoonOptions {
     this.licenseKey,
     this.baseUrl = 'https://api.thoon.dev',
     this.feedBaseUrl,
+    this.downloadTimeout = const Duration(minutes: 5),
   });
 }
 
@@ -68,7 +82,8 @@ class ThoonAsset {
         kind: (json['kind'] as String?) ?? 'full',
         component: (json['component'] as String?) ?? 'main',
         fileName: (json['fileName'] as String?) ?? '',
-        sizeBytes: json['sizeBytes'] is num ? (json['sizeBytes'] as num).toInt() : null,
+        sizeBytes:
+            json['sizeBytes'] is num ? (json['sizeBytes'] as num).toInt() : null,
         sha256: json['sha256'] as String?,
         url: (json['url'] as String?) ?? '',
       );
@@ -178,11 +193,13 @@ class ThoonCrashReport {
   final String errorType;
   final String message;
   final String? signature;
+  final String? stack;
 
   const ThoonCrashReport({
     required this.errorType,
     required this.message,
     this.signature,
+    this.stack,
   });
 }
 
